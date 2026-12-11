@@ -78,9 +78,10 @@ async function loadCanonicalHandover() {
     }
   }
 
-  // Browser dashboard fallback via Vite dev server or static fallback
+  // Browser dashboard via Vite URL resolution (respects apps/dashboard root)
   try {
-    const resp = await fetch('/candidate/black-box/handover.json');
+    const url = new URL('./handover.json', import.meta.url).href;
+    const resp = await fetch(url);
     if (resp.ok) {
       const parsed = await resp.json();
       return { ok: true, data: parsed };
