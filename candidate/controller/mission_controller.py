@@ -1,9 +1,9 @@
 """
-PROJECT ATLAS — Autonomous Fault-Resilient Python Mission Controller (Level 1)
+PROJECT ATLAS — Autonomous Fault-Resilient Python Mission Controller (Level 2 Optimized)
 
 Finite-state mission workflow:
   INIT_SCAN -> PRE_GRASP_APPROACH -> DESCEND_TO_GRASP -> GRASP_AND_RECOVER
-  -> LIFT_TO_CLEAR -> TRANSIT_TO_DEST -> DESCEND_TO_PLACE
+  -> COMPUTE_GRASP_OFFSET -> TRANSIT_TO_DEST -> DESCEND_TO_PLACE
   -> RELEASE_AND_RETRACT -> VERIFY_MISSION
 """
 
@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
@@ -20,14 +20,16 @@ sys.path.insert(0, str(REPO_ROOT / "candidate"))
 
 from atlas_client import AtlasClient  # noqa: E402
 from strategies.planner import (  # noqa: E402
+    compute_joint_move_duration,
     is_segment_clear,
-    joint_time_estimate,
+    joint_delta_sum,
     plan_joint_path,
     solve_valid_ik_branches,
 )
 
-DEFAULT_SPEED_SCALE = 0.85
-APPROACH_SPEED_SCALE = 0.65
+# Validated max speedScale = 1.0 per packages/robot-model/index.js (all segments pre-checked)
+TRANSIT_SPEED_SCALE = 1.0
+APPROACH_SPEED_SCALE = 1.0
 MAX_GRASP_RETRIES = 5
 
 
@@ -40,7 +42,7 @@ def _rotate_xy(dx: float, dy: float, angle: float) -> Tuple[float, float]:
 def _execute_joint_path(
     client: AtlasClient,
     path: List[List[float]],
-    speed_scale: float = DEFAULT_SPEED_SCALE,
+    speed_scale: float = TRANSIT_SPEED_SCALE,
 ) -> None:
     """Publish TCP trajectory preview and execute verified collision-free joint segments."""
     tcp_points: List[List[float]] = []
@@ -62,11 +64,11 @@ def _select_hover_and_target_branches(
     target_pos: List[float],
     yaw: float,
     seed_joints: List[float],
-    z_offsets: Tuple[float, ...] = (0.14, 0.10, 0.18, 0.24, 0.08),
+    z_offsets: Tuple[float, ...] = (0.08, 0.11, 0.14, 0.18),
 ) -> Tuple[List[float], List[List[float]], List[List[float]]]:
     """
-    Find collision-free IK branches for `target_pos` and a directly connected hover pose
-    above it so vertical approach/descent stays in a consistent joint branch.
+    Find collision-free IK branches for `target_pos` and the lowest-height hover pose
+    directly above it that has a swept-clear vertical descent segment.
     """
     target_branches = solve_valid_ik_branches(client, target_pos, yaw=yaw, seed_joints=seed_joints)
     if not target_branches:
@@ -93,7 +95,13 @@ def _pick_best_connected_target(
     q_current: List[float],
     target_branches: List[List[float]],
 ) -> List[float]:
-    ordered = sorted(target_branches, key=lambda q: joint_time_estimate(q_current, q))
+    ordered = sorted(
+        target_branches,
+        key=lambda q: (
+            compute_joint_move_duration(q_current, q, APPROACH_SPEED_SCALE)
+            + 0.025 * joint_delta_sum(q_current, q)
+        ),
+    )
     for qt in ordered:
         clear, _ = is_segment_clear(client, q_current, qt)
         if clear:
@@ -123,7 +131,7 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
         f"yaw={pickup_yaw:.3f} | Dest={[round(v, 4) for v in dest['position']]} | Obstacles={len(env.get('obstacles', []))}"
     )
 
-    # 2. PRE_GRASP_APPROACH: Plan collision-free path to hover above EM-01
+    # 2. PRE_GRASP_APPROACH: Compact top-down hover above EM-01
     pre_grasp_pos, pre_grasp_branches, grasp_branches = _select_hover_and_target_branches(
         client, obj_pos, yaw=pickup_yaw, seed_joints=q_curr
     )
@@ -135,13 +143,13 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
         start_pos=tcp_curr,
         goal_pos=pre_grasp_pos,
         transit_yaw=pickup_yaw,
-        speed_scale=DEFAULT_SPEED_SCALE,
+        speed_scale=TRANSIT_SPEED_SCALE,
     )
     if approach_path is None:
         raise RuntimeError("Failed to find collision-free path to pre-grasp hover pose.")
-    _execute_joint_path(client, approach_path, speed_scale=DEFAULT_SPEED_SCALE)
+    _execute_joint_path(client, approach_path, speed_scale=TRANSIT_SPEED_SCALE)
 
-    # 3. DESCEND_TO_GRASP: Refresh sensor pose and descend safely to module center
+    # 3. DESCEND_TO_GRASP: Refresh object pose and descend vertically to module center
     q_curr = client.get_joint_positions()["data"]
     refreshed_obj = client.get_object_pose(target_id)["data"]
     grasp_pos = list(refreshed_obj["position"])
@@ -168,7 +176,6 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
         if not open_res.get("ok"):
             raise RuntimeError(f"open_gripper during recovery failed: {open_res.get('message')}")
 
-        # Refresh object reading & re-center only if reading changed significantly
         refreshed = client.get_object_pose(target_id)["data"]
         tcp_now = client.get_end_effector_pose()["data"]["position"]
         dxy = math.hypot(refreshed["position"][0] - tcp_now[0], refreshed["position"][1] - tcp_now[1])
@@ -184,15 +191,13 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
     if not grasped:
         raise RuntimeError(f"Failed to grasp {target_id} after {MAX_GRASP_RETRIES} attempts.")
 
-    # Double-check held state before lifting/transporting
     grip_verify = client.inspect_gripper()["data"]
     if grip_verify.get("holdingObjectId") != target_id:
         raise RuntimeError("Safety abort: gripper does not confirm held object before transport.")
 
-    # 5. COMPUTE_GRASP_OFFSET: Held object pose is noise-free; compensate TCP target for exact placement
+    # 5. COMPUTE_GRASP_OFFSET: Held object pose is noise-free; compensate TCP target
     held_obj = client.get_object_pose(target_id)["data"]
     tcp_at_grasp = client.get_end_effector_pose()["data"]["position"]
-    held_yaw = float(held_obj.get("yaw", grasp_yaw))
     grasp_offset = [
         held_obj["position"][0] - tcp_at_grasp[0],
         held_obj["position"][1] - tcp_at_grasp[1],
@@ -203,7 +208,6 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
     place_yaw = float(dest_yaw) if (dest.get("yawTolerance") is not None and dest_yaw is not None) else grasp_yaw
     rot_ox, rot_oy = _rotate_xy(grasp_offset[0], grasp_offset[1], place_yaw - grasp_yaw)
 
-    # Release slightly (+2 mm) above nominal resting height: keeps box clear of platform solid and well within drop tolerance (45 mm)
     dest_pos = list(dest["position"])
     place_tcp_pos = [
         dest_pos[0] - rot_ox,
@@ -211,23 +215,7 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
         dest_pos[2] - grasp_offset[2] + 0.002,
     ]
 
-    # 6. LIFT_TO_CLEAR: Lift vertically out of Source Station A
-    q_curr = client.get_joint_positions()["data"]
-    tcp_now = client.get_end_effector_pose()["data"]["position"]
-    lift_pos = [tcp_now[0], tcp_now[1], tcp_now[2] + 0.14]
-    lift_branches = solve_valid_ik_branches(client, lift_pos, yaw=grasp_yaw, seed_joints=q_curr)
-    if not lift_branches:
-        # Try slightly higher or lower lift clearance if 0.14m hits an overhead bound
-        for dz in (0.10, 0.18, 0.24, 0.07):
-            cand_pos = [tcp_now[0], tcp_now[1], tcp_now[2] + dz]
-            lift_branches = solve_valid_ik_branches(client, cand_pos, yaw=grasp_yaw, seed_joints=q_curr)
-            if lift_branches:
-                lift_pos = cand_pos
-                break
-    q_lift = _pick_best_connected_target(client, q_curr, lift_branches)
-    _execute_joint_path(client, [q_curr, q_lift], speed_scale=APPROACH_SPEED_SCALE)
-
-    # 7. TRANSIT_TO_DEST: Plan collision-free path (with carried module) to pre-place hover
+    # 6. TRANSIT_TO_DEST: Plan directly from grasp pose (avoiding mandatory lift-stop overhead when clear)
     q_curr = client.get_joint_positions()["data"]
     pre_place_pos, pre_place_branches, place_branches = _select_hover_and_target_branches(
         client, place_tcp_pos, yaw=place_yaw, seed_joints=q_curr
@@ -237,16 +225,16 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
         q_curr,
         pre_place_branches,
         env,
-        start_pos=lift_pos,
+        start_pos=tcp_at_grasp,
         goal_pos=pre_place_pos,
         transit_yaw=place_yaw,
-        speed_scale=DEFAULT_SPEED_SCALE,
+        speed_scale=TRANSIT_SPEED_SCALE,
     )
     if transit_path is None:
         raise RuntimeError("Failed to find collision-free transit path to Processing Station B.")
-    _execute_joint_path(client, transit_path, speed_scale=DEFAULT_SPEED_SCALE)
+    _execute_joint_path(client, transit_path, speed_scale=TRANSIT_SPEED_SCALE)
 
-    # 8. DESCEND_TO_PLACE & RELEASE_AND_RETRACT
+    # 7. DESCEND_TO_PLACE & RELEASE_AND_RETRACT
     q_curr = client.get_joint_positions()["data"]
     q_place = _pick_best_connected_target(client, q_curr, place_branches)
     _execute_joint_path(client, [q_curr, q_place], speed_scale=APPROACH_SPEED_SCALE)
@@ -255,9 +243,9 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
     if not open_res.get("ok"):
         raise RuntimeError(f"Release failed [{open_res.get('code')}]: {open_res.get('message')}")
 
-    # Retract vertically to leave station clear
+    # Compact safe retract (+0.065 m clears top of 0.08 m EM-01)
     q_curr = client.get_joint_positions()["data"]
-    retract_pos = [place_tcp_pos[0], place_tcp_pos[1], place_tcp_pos[2] + 0.14]
+    retract_pos = [place_tcp_pos[0], place_tcp_pos[1], place_tcp_pos[2] + 0.065]
     retract_branches = solve_valid_ik_branches(client, retract_pos, yaw=place_yaw, seed_joints=q_curr)
     if retract_branches:
         try:
@@ -266,7 +254,7 @@ def run_mission(client: AtlasClient) -> Dict[str, Any]:
         except RuntimeError:
             pass
 
-    # 9. VERIFY_MISSION
+    # 8. VERIFY_MISSION
     status = client.get_mission_status()["data"]
     m = status["metrics"]
     print(
